@@ -105,6 +105,7 @@ pull() {
   docker pull -q "$(image "$version")" || die "Không tải được image $(image "$version")."
   rm -rf "$DOCKER_CONFIG"
   unset DOCKER_CONFIG
+  trap - EXIT
 }
 
 install_version() {
