@@ -1,0 +1,126 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+# Mỗi nhánh chạy lần lượt, không hủy ngang một lần deploy đang dở.
+concurrency:
+  group: pipeline-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Chạy với mọi push và pull request. Job này đỏ thì các job dưới không chạy, website giữ bản cũ.
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: chi-dung-de-test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - name: Unit test luật đặt phòng
+        working-directory: server
+        run: npm ci && npm test
+      - name: Test API với PostgreSQL thật
+        working-directory: server
+        run: npm run test:integration
+        env: { TEST_DATABASE_URL: "postgres://postgres:chi-dung-de-test@localhost:5432/postgres" }
+      - name: Kiểm tra quy tắc cảnh báo
+        run: >
+          docker run --rm -v "$PWD/monitoring/prometheus:/p:ro" --entrypoint sh prom/prometheus:v3.13.7
+          -c "promtool check config /p/prometheus.yml && promtool test rules /p/alerts.test.yml"
+      - name: Build thử image
+        run: docker build --build-arg APP_VERSION=${{ github.sha }} -t roombook:thu .
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # đẩy image lên ghcr.io
+    env:
+      GH_TOKEN: ${{ github.token }} # token tạm, GitHub tự thu hồi khi job kết thúc
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image và đẩy lên GitHub Container Registry
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --build-arg APP_VERSION="$GITHUB_SHA" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" -t "$image" .
+          docker push "$image"
+      - name: Chuẩn bị SSH
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077; echo "$SSH_KEY" > ~/.ssh/id_ed25519)
+          echo "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      - name: Deploy lên VPS
+        # Token gửi qua stdin để VPS tải image. Script trên VPS thay từng app và tự quay lui nếu hỏng.
+        run: echo "$GH_TOKEN" | ssh -o StrictHostKeyChecking=yes -p "$PORT" "roombook-deploy@$HOST" "deploy $GITHUB_SHA"
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          PORT: ${{ secrets.VPS_PORT }}
+      - name: Kiểm tra website từ internet
+        run: |
+          for _ in $(seq 1 10); do
+            body=$(curl -fsS -m 10 "https://$DOMAIN/api/health" || true)
+            echo "$body"
+            if [[ "$body" == *"\"version\":\"$GITHUB_SHA\""* ]]; then
+              curl -fsS -m 10 "https://$DOMAIN/" | grep -q 'id="root"'
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Website không trả đúng phiên bản vừa deploy"
+          exit 1
+        env:
+          DOMAIN: ${{ vars.DOMAIN }}
+
+  # Một job riêng gửi đúng một tin cho mỗi lần push vào main, dù test hay deploy hỏng ở bước nào.
+  notify:
+    needs: [test, deploy]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Gửi Telegram
+        # Nội dung commit truyền qua biến môi trường, không ghép vào lệnh, để tránh bị chèn lệnh.
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST: ${{ needs.test.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+          DOMAIN: ${{ vars.DOMAIN }}
+          LOG: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          commit="${GITHUB_SHA:0:7} ${MESSAGE%%$'\n'*}"
+          if [[ "$DEPLOY" == success ]]; then
+            text=$(printf '✅ RoomBook deploy thành công\nNgười push: %s\nCommit: %s\nhttps://%s' "$GITHUB_ACTOR" "$commit" "$DOMAIN")
+          else
+            step=$([[ "$TEST" == success ]] && echo "deploy" || echo "test (website giữ bản cũ)")
+            text=$(printf '❌ RoomBook deploy thất bại ở bước %s\nNgười push: %s\nCommit: %s\nLog: %s' "$step" "$GITHUB_ACTOR" "$commit" "$LOG")
+          fi
+          { echo "TEXT<<HET_$GITHUB_RUN_ID"; echo "$text"; echo "HET_$GITHUB_RUN_ID"; } >>"$GITHUB_ENV" # cho bước Discord
+          curl -fsS -o /dev/null --retry 3 "https://api.telegram.org/bot$TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$CHAT_ID" --data-urlencode "text=$text"
+      - name: Gửi Discord (bỏ qua nếu chưa có secret)
+        if: always()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [[ -z "$WEBHOOK" ]]; then echo 'Chưa cấu hình Discord, bỏ qua.'; exit 0; fi
+          # allowed_mentions rỗng: commit có chữ @everyone cũng không gọi cả server.
+          jq -n --arg text "$TEXT" '{content: $text[0:1900], allowed_mentions: {parse: []}}' |
+            curl -fsS -o /dev/null --retry 3 -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK"

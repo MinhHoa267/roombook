@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+ops/config.env
+*.pem
+*.key
+id_*
+roombook_deploy*
+*.sql.gz
+*.dump

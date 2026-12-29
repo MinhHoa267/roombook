@@ -1,0 +1,17 @@
+[Unit]
+Description=RoomBook (2 app + PostgreSQL, chạy bằng Docker Compose)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+# Trước lần deploy đầu tiên chưa có phiên bản nào để chạy.
+ConditionPathExists=/opt/roombook/release.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/roombook start
+ExecStop=/usr/local/bin/roombook stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

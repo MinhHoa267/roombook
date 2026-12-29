@@ -1,0 +1,56 @@
+name: Rollback
+
+# Bấm tay trong tab Actions > Rollback > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Mã commit đủ 40 ký tự. Để trống là quay về bản ngay trước.
+        required: false
+
+# Chung nhóm với deploy của nhánh main nên hai việc không chạy chồng nhau.
+concurrency:
+  group: pipeline-push-refs/heads/main
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Quay về bản cũ trên VPS
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077; echo "$SSH_KEY" > ~/.ssh/id_ed25519)
+          echo "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          if [[ ! "$COMMIT" =~ ^([0-9a-f]{40})?$ ]]; then echo "::error::Mã commit không đúng"; exit 1; fi
+          ssh -n -o StrictHostKeyChecking=yes -p "$PORT" "roombook-deploy@$HOST" "rollback $COMMIT"
+        env:
+          COMMIT: ${{ inputs.commit }}
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          HOST: ${{ secrets.VPS_HOST }}
+          PORT: ${{ secrets.VPS_PORT }}
+      - name: Gửi Telegram
+        if: always()
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LOG: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ICON: ${{ job.status == 'success' && '✅' || '❌' }}
+        run: |
+          text=$(printf '%s RoomBook rollback\nNgười chạy: %s\nLog: %s' "$ICON" "$GITHUB_ACTOR" "$LOG")
+          { echo "TEXT<<HET_$GITHUB_RUN_ID"; echo "$text"; echo "HET_$GITHUB_RUN_ID"; } >>"$GITHUB_ENV" # cho bước Discord
+          curl -fsS -o /dev/null --retry 3 "https://api.telegram.org/bot$TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$CHAT_ID" \
+            --data-urlencode "text=$text"
+      - name: Gửi Discord (bỏ qua nếu chưa có secret)
+        if: always()
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [[ -z "$WEBHOOK" ]]; then echo 'Chưa cấu hình Discord, bỏ qua.'; exit 0; fi
+          # allowed_mentions rỗng: commit có chữ @everyone cũng không gọi cả server.
+          jq -n --arg text "$TEXT" '{content: $text[0:1900], allowed_mentions: {parse: []}}' |
+            curl -fsS -o /dev/null --retry 3 -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK"

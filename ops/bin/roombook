@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# Lệnh vận hành RoomBook trên VPS. Chạy "roombook" không tham số để xem danh sách lệnh.
+set -euo pipefail
+
+HOME_DIR=/opt/roombook
+WEB_DIR=/var/www/roombook
+BACKUP_DIR=/var/backups/roombook
+UPSTREAM=/etc/nginx/roombook/upstream.conf
+RELEASES=$HOME_DIR/releases.log # mỗi dòng: thời điểm + mã commit của một lần deploy thành công
+KEEP_RELEASES=5
+KEEP_BACKUPS=7
+
+die() { echo "LỖI: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+compose() {
+  docker compose -f "$HOME_DIR/compose.yml" --env-file "$HOME_DIR/app.env" --env-file "$HOME_DIR/release.env" "$@"
+}
+image() { echo "ghcr.io/$(sed -n 's/^IMAGE_REPO=//p' "$HOME_DIR/app.env"):$1"; }
+current_version() { sed -n 's/^IMAGE_TAG=//p' "$HOME_DIR/release.env" 2>/dev/null || true; }
+set_version() { echo "IMAGE_TAG=$1" >"$HOME_DIR/release.env"; }
+
+# route        : Nginx gửi request cho cả hai app
+# route 5101   : tạm rút app ở cổng 5101 ra để thay phiên bản
+route() {
+  local down="${1:-}" port
+  {
+    echo "upstream roombook_api {"
+    for port in 5101 5102; do
+      echo "    server 127.0.0.1:$port max_fails=2 fail_timeout=5s$([[ "$port" == "$down" ]] && echo ' down');"
+    done
+    echo "    keepalive 16;"
+    echo "}"
+  } >"$UPSTREAM.new"
+  mv "$UPSTREAM.new" "$UPSTREAM"
+  nginx -t -q && nginx -s reload
+}
+
+# Đợi tối đa 60 giây để app ở cổng $1 khỏe và đang chạy đúng phiên bản $2.
+wait_healthy() {
+  local body
+  for _ in $(seq 1 60); do
+    body=$(curl -fsS -m 2 "http://127.0.0.1:$1/api/health" 2>/dev/null || true)
+    [[ "$body" == *"\"version\":\"$2\""* ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Thay từng app một: rút khỏi Nginx -> thay container -> đợi khỏe -> đưa lại vào Nginx.
+roll() {
+  local version=$1 n port
+  set_version "$version"
+  for n in 1 2; do
+    port=$((5100 + n))
+    say "Thay api-$n sang ${version:0:7}"
+    route "$port" || return 1
+    sleep 1 # cho các request đang dở ở app cũ chạy xong
+    compose up -d "api-$n" || return 1
+    if ! wait_healthy "$port" "$version"; then
+      echo "api-$n không khỏe sau 60 giây. Log cuối:" >&2
+      compose logs --tail 30 "api-$n" >&2 || true
+      return 1
+    fi
+  done
+  route
+}
+
+# Lấy file tĩnh từ image ra, rồi đổi symlink "current" trong một bước nên không có lúc nào thiếu file.
+publish_web() {
+  local version=$1 dir="$WEB_DIR/releases/$1" box
+  rm -rf "$dir.tmp"
+  mkdir -p "$dir.tmp" || return 1
+  box=$(docker create "$(image "$version")") || return 1
+  docker cp -q "$box:/app/public/." "$dir.tmp" || { docker rm "$box" >/dev/null; return 1; }
+  docker rm "$box" >/dev/null
+  chmod -R a+rX "$dir.tmp"
+  rm -rf "$dir"
+  mv "$dir.tmp" "$dir" && ln -sfn "$dir" "$WEB_DIR/current.new" || return 1
+  mv -T "$WEB_DIR/current.new" "$WEB_DIR/current"
+}
+
+remember() {
+  local version keep
+  echo "$(date +%FT%T%z) $1" >>"$RELEASES"
+  keep=$(tac "$RELEASES" | awk '!seen[$2]++ {print $2}' | head -n "$KEEP_RELEASES")
+  while read -r version; do
+    grep -qx "$version" <<<"$keep" && continue
+    docker image rm "$(image "$version")" >/dev/null 2>&1 || true
+    rm -rf "${WEB_DIR:?}/releases/$version"
+  done < <(awk '{print $2}' "$RELEASES" | sort -u)
+}
+
+pull() {
+  local version=$1 token=''
+  docker image inspect "$(image "$version")" >/dev/null 2>&1 && return 0
+  # GitHub Actions gửi token ngắn hạn qua stdin. Token để ở thư mục tạm và bị xóa ngay sau khi tải xong.
+  [[ -t 0 ]] || read -r -t 5 token || true
+  DOCKER_CONFIG=$(mktemp -d)
+  export DOCKER_CONFIG
+  trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+  if [[ -n "$token" ]]; then
+    docker login ghcr.io -u github-actions --password-stdin <<<"$token" >/dev/null 2>&1 || die "Không đăng nhập được ghcr.io."
+  fi
+  docker pull -q "$(image "$version")" || die "Không tải được image $(image "$version")."
+  rm -rf "$DOCKER_CONFIG"
+  unset DOCKER_CONFIG
+}
+
+install_version() {
+  local version=$1 previous
+  [[ "$version" =~ ^[0-9a-f]{40}$ ]] || die "Mã phiên bản phải là mã commit đủ 40 ký tự."
+  # Chỉ một lần deploy chạy tại một thời điểm.
+  exec 9>/run/lock/roombook-deploy.lock
+  flock -n 9 || die "Đang có lần deploy khác chạy."
+  previous=$(current_version)
+  say "Tải image ${version:0:7}"
+  pull "$version"
+  if roll "$version" && publish_web "$version"; then
+    remember "$version"
+    # Để systemd biết dịch vụ đang chạy; lần sau VPS bật lại sẽ tự chạy.
+    systemctl start roombook.service
+    say "Xong: đang chạy ${version:0:7}"
+    return 0
+  fi
+  if [[ -n "$previous" && "$previous" != "$version" ]]; then
+    say "Bản mới hỏng, quay về ${previous:0:7}"
+    if ! roll "$previous" || ! publish_web "$previous"; then
+      die "Quay về bản cũ cũng hỏng. Xem docs/RUNBOOK.md, mục AppDown."
+    fi
+  fi
+  die "Deploy ${version:0:7} thất bại."
+}
+
+rollback() {
+  local version=${1:-}
+  if [[ -z "$version" ]]; then
+    version=$(tac "$RELEASES" 2>/dev/null | awk -v now="$(current_version)" '$2 != now {print $2; exit}')
+    [[ -n "$version" ]] || die "Chưa có bản nào trước đó để quay về."
+  fi
+  install_version "$version"
+}
+
+backup() {
+  local file
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  file="$BACKUP_DIR/roombook-$(date +%F-%H%M%S).sql.gz"
+  # Ghi ra file tạm, xong mới đổi tên: không bao giờ có bản backup dở dang mang tên thật.
+  compose exec -T db pg_dump -U postgres --clean --if-exists roombook | gzip >"$file.tmp"
+  gzip -t "$file.tmp"
+  mv "$file.tmp" "$file"
+  find "$BACKUP_DIR" -name 'roombook-*.sql.gz' | sort -r | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm --
+  say "Đã backup: $file ($(du -h "$file" | cut -f1))"
+}
+
+restore() {
+  local file=${1:-} answer
+  [[ -f "$file" ]] || die "Cách dùng: roombook restore <file .sql.gz>. Các bản đang có: $(find "$BACKUP_DIR" -name '*.sql.gz' 2>/dev/null | sort | tr '\n' ' ')"
+  gzip -t "$file" || die "File backup bị hỏng."
+  echo "Dữ liệu hiện tại sẽ bị thay bằng bản $file."
+  read -r -p "Gõ KHOI PHUC để tiếp tục: " answer
+  [[ "$answer" == "KHOI PHUC" ]] || die "Đã dừng, chưa thay đổi gì."
+  backup # giữ lại hiện trạng để còn đường lui
+  # Một transaction: lỗi giữa chừng thì dữ liệu cũ còn nguyên.
+  gunzip -c "$file" | compose exec -T db psql -q -v ON_ERROR_STOP=1 --single-transaction -U postgres roombook >/dev/null
+  say "Đã khôi phục từ $file"
+}
+
+grafana_viewer() {
+  local password admin code
+  password=$(openssl rand -hex 8)
+  admin=$(sed -n 's/^GRAFANA_ADMIN_PASSWORD=//p' "$HOME_DIR/monitoring/.env")
+  # Mật khẩu truyền qua stdin nên không hiện trong danh sách tiến trình.
+  code=$(curl -s -o /dev/null -w '%{http_code}' -K - <<EOF
+user = "admin:$admin"
+url = "http://127.0.0.1:3100/grafana/api/admin/users"
+header = "Content-Type: application/json"
+data = "{\"name\":\"Giảng viên\",\"login\":\"giangvien\",\"password\":\"$password\"}"
+EOF
+  )
+  case "$code" in
+    200) echo "Tài khoản chỉ xem: giangvien / $password" ;;
+    412) die "Tài khoản giangvien đã có. Đổi mật khẩu trong Grafana bằng tài khoản admin." ;;
+    *) die "Grafana trả mã $code. Kiểm tra: roombook status" ;;
+  esac
+}
+
+status() {
+  echo "Phiên bản: $(current_version)"
+  for port in 5101 5102; do
+    printf 'Cổng %s: ' "$port"
+    curl -sS -m 3 "http://127.0.0.1:$port/api/health" 2>&1 || true
+    echo
+  done
+  docker ps --filter name=roombook --format 'table {{.Names}}\t{{.Status}}'
+  echo "Backup gần nhất: $(find "$BACKUP_DIR" -name '*.sql.gz' 2>/dev/null | sort | tail -1)"
+}
+
+usage() {
+  cat <<'EOF'
+Cách dùng: roombook <lệnh>
+  status            xem phiên bản, sức khỏe, container
+  logs              xem log hai app (Ctrl+C để thoát)
+  drill-stop        diễn tập sự cố: tắt cả hai app, database vẫn chạy
+  drill-start       bật lại hai app
+  rollback [commit] quay về bản trước, hoặc về đúng commit chỉ định
+  backup            backup database ngay
+  restore <file>    khôi phục database từ file backup
+  grafana-viewer    tạo tài khoản Grafana chỉ xem cho giảng viên
+  start | stop      systemd dùng khi bật, tắt VPS
+  deploy <commit>   GitHub Actions dùng
+EOF
+}
+
+[[ $EUID -eq 0 ]] || die "Cần quyền root."
+umask 022
+case "${1:-}" in
+  start) compose up -d --remove-orphans && route ;;
+  stop) compose stop ;;
+  deploy) install_version "${2:-}" ;;
+  rollback) rollback "${2:-}" ;;
+  status) status ;;
+  logs) compose logs -f --tail 100 api-1 api-2 ;;
+  drill-stop) compose stop api-1 api-2 && date '+Đã tắt lúc %T' ;;
+  drill-start) compose start api-1 api-2 && date '+Đã bật lúc %T' ;;
+  backup) backup ;;
+  restore) restore "${2:-}" ;;
+  grafana-viewer) grafana_viewer ;;
+  *) usage ;;
+esac

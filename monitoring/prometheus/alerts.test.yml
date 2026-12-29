@@ -1,0 +1,26 @@
+# Test cho quy tắc cảnh báo, CI chạy bằng promtool.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: Tắt cả hai app thì báo sau 1 phút, bật lại thì hết
+    interval: 15s
+    input_series:
+      - { series: 'up{job="roombook",instance="api-1:5000"}', values: '1x4 0x8 1x8' }
+      - { series: 'up{job="roombook",instance="api-2:5000"}', values: '1x4 0x8 1x8' }
+    alert_rule_test:
+      - { eval_time: 1m45s, alertname: AppDown, exp_alerts: [] }
+      - eval_time: 2m30s
+        alertname: AppDown
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: Cả hai app đều chết, website không dùng được.
+              action: roombook status
+      - { eval_time: 4m, alertname: AppDown, exp_alerts: [] }
+  - name: CPU cao 3 phút rồi hạ thì không báo
+    interval: 15s
+    input_series:
+      - { series: 'node_cpu_seconds_total{mode="idle",cpu="0"}', values: '0+15x40 600+0x12 600+15x60' }
+    alert_rule_test:
+      - { eval_time: 13m, alertname: HighCpu, exp_alerts: [] }
+      - { eval_time: 18m, alertname: HighCpu, exp_alerts: [] }

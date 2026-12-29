@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Khóa SSH của GitHub Actions chỉ chạy được file này (xem authorized_keys của user roombook-deploy).
+# Lộ khóa thì kẻ xấu cũng chỉ gọi được deploy và rollback, không mở được shell trên VPS.
+set -euo pipefail
+read -r action version extra <<<"${SSH_ORIGINAL_COMMAND:-}"
+if [[ "$action" =~ ^(deploy|rollback)$ && "$version" =~ ^([0-9a-f]{40})?$ && -z "$extra" ]]; then
+  exec sudo -n /usr/local/bin/roombook "$action" ${version:+"$version"}
+fi
+echo "Lệnh không được phép." >&2
+exit 1

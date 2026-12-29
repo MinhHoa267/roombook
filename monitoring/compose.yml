@@ -1,0 +1,73 @@
+# Bộ giám sát. Tách khỏi compose.yml của app để tắt app khi diễn tập thì giám sát vẫn chạy.
+name: roombook-monitoring
+
+x-common: &common
+  restart: unless-stopped
+  networks: [roombook]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  prometheus:
+    <<: *common
+    image: prom/prometheus:v3.13.7
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    mem_limit: 300m
+
+  alertmanager:
+    <<: *common
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    mem_limit: 80m
+
+  # Đọc CPU, RAM, ổ đĩa của VPS qua thư mục gốc gắn chỉ-đọc.
+  node-exporter:
+    <<: *common
+    image: prom/node-exporter:v1.13.1
+    command: ["--path.rootfs=/host"]
+    pid: host
+    volumes: ["/:/host:ro,rslave"]
+    mem_limit: 60m
+
+  # Cổng duy nhất mở ra, và chỉ ở 127.0.0.1. Người xem vào qua Nginx: https://<domain>/grafana/
+  grafana:
+    <<: *common
+    image: grafana/grafana:13.3.4
+    ports: ["127.0.0.1:3100:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SERVER_ROOT_URL: https://${DOMAIN}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 400m
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
+
+networks:
+  roombook:
+    name: roombook
+    external: true

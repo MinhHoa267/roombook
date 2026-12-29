@@ -1,0 +1,7 @@
+[Unit]
+Description=Backup database RoomBook
+After=roombook.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/roombook backup

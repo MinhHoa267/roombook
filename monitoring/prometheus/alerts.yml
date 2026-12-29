@@ -1,0 +1,82 @@
+# "for" là thời gian điều kiện phải đúng liên tục trước khi báo, để không kêu vì những cú nhảy ngắn.
+# "action" là lệnh đầu tiên người trực cần chạy. Hướng dẫn đủ: docs/RUNBOOK.md
+groups:
+  - name: ung-dung
+    rules:
+      - alert: AppDown
+        expr: sum(up{job="roombook"}) == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: Cả hai app đều chết, website không dùng được.
+          action: roombook status
+
+      # Phải lâu hơn một lần deploy (mỗi app ngắt vài giây) để deploy không gây báo động.
+      - alert: OneInstanceDown
+        expr: sum(up{job="roombook"}) == 1
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: Một trong hai app chết, website vẫn chạy bằng app còn lại.
+          action: roombook status
+
+      - alert: DatabaseDown
+        expr: max(roombook_db_up) == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: App không hỏi được PostgreSQL.
+          action: docker logs --tail 50 roombook-db-1
+
+      # Cần có trên 0,1 request/giây để một lỗi lẻ lúc vắng khách không thành 100%.
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+          and sum(rate(http_requests_total[5m])) > 0.1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: '{{ $value | humanizePercentage }} request bị lỗi máy chủ trong 5 phút qua.'
+          action: roombook logs
+
+      - alert: SlowResponses
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: 5% request chậm nhất mất hơn {{ $value | humanizeDuration }}.
+          action: docker stats --no-stream
+
+  - name: may-chu
+    rules:
+      - alert: HighCpu
+        expr: 100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 80
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: CPU ở mức {{ $value | printf "%.0f" }}% suốt 5 phút.
+          action: top -o %CPU
+
+      - alert: HighMemory
+        expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: RAM đã dùng {{ $value | printf "%.0f" }}%.
+          action: docker stats --no-stream
+
+      - alert: DiskAlmostFull
+        expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: Ổ đĩa đã dùng {{ $value | printf "%.0f" }}%.
+          action: docker system df
+
+      - alert: NodeExporterDown
+        expr: up{job="node"} == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: Mất số liệu CPU, RAM, ổ đĩa của VPS.
+          action: docker logs --tail 50 roombook-monitoring-node-exporter-1

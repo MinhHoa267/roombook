@@ -1,0 +1,24 @@
+{{ define "roombook" -}}
+{{ range .Alerts -}}
+{{ if eq .Status "firing" }}🔥 <b>FIRING: {{ .Labels.alertname }}</b> ({{ .Labels.severity }}){{ else }}✅ <b>RESOLVED: {{ .Labels.alertname }}</b>{{ end }}
+{{ if eq .Status "resolved" }}Đã hết: {{ end }}{{ .Annotations.summary }}
+{{ if eq .Status "firing" -}}
+Chạy trên VPS: <code>{{ .Annotations.action }}</code>
+Dashboard: https://__DOMAIN__/grafana/
+{{- else -}}
+Cảnh báo kéo dài: {{ .EndsAt.Sub .StartsAt }}
+{{- end }}
+{{ end }}
+{{- end }}
+
+{{ define "roombook_discord" -}}
+{{ range .Alerts -}}
+{{ if eq .Status "resolved" }}✅ Đã hết: {{ else }}🔥 {{ end }}{{ .Annotations.summary }}
+{{ if eq .Status "firing" -}}
+Chạy trên VPS: `{{ .Annotations.action }}`
+Dashboard: https://__DOMAIN__/grafana/
+{{- else -}}
+Cảnh báo kéo dài: {{ .EndsAt.Sub .StartsAt }}
+{{- end }}
+{{ end }}
+{{- end }}

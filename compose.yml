@@ -1,0 +1,58 @@
+# Ứng dụng RoomBook. Trên VPS file này nằm ở /opt/roombook/compose.yml và do systemd (roombook.service) bật.
+name: roombook
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
+x-api: &api
+  image: ghcr.io/${IMAGE_REPO}:${IMAGE_TAG}
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgres://roombook:${APP_DB_PASSWORD}@db:5432/roombook
+    ACCESS_KEY: ${ACCESS_KEY}
+  depends_on:
+    db: { condition: service_healthy }
+  networks: [roombook]
+  mem_limit: 200m
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: *logging
+
+services:
+  # Hai bản giống nhau để deploy lần lượt từng bản, website không bị ngắt.
+  # Chỉ mở ở 127.0.0.1: từ internet phải đi qua Nginx.
+  api-1:
+    <<: *api
+    ports: ["127.0.0.1:5101:5000"]
+  api-2:
+    <<: *api
+    ports: ["127.0.0.1:5102:5000"]
+
+  # Không có mục "ports": chỉ container cùng mạng Docker gọi được database.
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "roombook", "-d", "roombook"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [roombook]
+    mem_limit: 300m
+    logging: *logging
+
+volumes:
+  db-data:
+
+networks:
+  roombook:
+    name: roombook
+    external: true
